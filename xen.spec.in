@@ -408,7 +408,8 @@ cp -v %{SOURCE3} xen/.config
 %define ocaml_flags OCAML_TOOLS=n
 %endif
 %if %build_efi
-%define efi_flags EFI_VENDOR=qubes
+# QUBES SPECIFIC LINE
+%define efi_flags EFI_VENDOR=qubes INSTALL_EFI_STRIP=1
 mkdir -p dist/install/boot/efi/efi/qubes
 %endif
 %if %build_ocaml
@@ -525,8 +526,9 @@ mkdir -p %{buildroot}/boot/efi/efi/qubes
 # END QUBES SPECIFIC PART
 mv %{buildroot}/boot/efi/efi %{buildroot}/boot/efi/EFI
 # BEGIN QUBES SPECIFIC PART
-# Keep the ESP small; the same file is in _libdir/efi
-rm -f %{buildroot}/boot/efi/EFI/qubes/xen-%{upstream_version}.efi
+# use the stripped ESP copy; debug info is in xen-*.efi.elf
+mv %{buildroot}/boot/efi/EFI/qubes/xen-%{upstream_version}.efi \
+    %{buildroot}%{_libdir}/efi/xen-%{upstream_version}.efi
 # END QUBES SPECIFIC PART
 %endif
 %if %build_xsm
