@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: faycalbaklouti <133955468+faycalbaklouti@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 07:42:22 +0000
+Subject: [PATCH] x86/hvm/ioreq: do not re-insert a freed legacy ioreq page
+ into the p2m
+
+An ioreq server's legacy ioreq pages can be mapped with
+XEN_DMOP_get_ioreq_server_info after the server was enabled. Enabling
+had then nothing to remove from the target's p2m, but disabling or
+destroying the server calls hvm_add_ioreq_gfn(), which unconditionally
+inserts the page into the p2m as p2m_ram_rw. If the emulator released
+the GFN with XENMEM_decrease_reservation in between, the page is no
+longer allocated, and destroy_ring_for_helper() then frees it while
+the target domain still maps it.
+
+Refuse to map legacy GFNs into an enabled server, remember whether
+hvm_remove_ioreq_gfn() actually removed the page (after checking under
+the p2m lock that the GFN still maps this allocated page), and only
+re-insert a page that was removed and is still allocated.
+---
+ xen/arch/x86/hvm/ioreq.c | 35 ++++++++++++++++++++++++++++++++++-
+ xen/common/ioreq.c       |  7 +++++++
+ xen/include/xen/ioreq.h  |  1 +
+ 3 files changed, 42 insertions(+), 1 deletion(-)
+
+diff --git a/xen/arch/x86/hvm/ioreq.c b/xen/arch/x86/hvm/ioreq.c
+index a5fa97e..06ca446 100644
+--- a/xen/arch/x86/hvm/ioreq.c
++++ b/xen/arch/x86/hvm/ioreq.c
+@@ -130,6 +130,7 @@ static void hvm_unmap_ioreq_gfn(struct ioreq_server *s, bool buf)
+ 
+     destroy_ring_for_helper(&iorp->va, iorp->page);
+     iorp->page = NULL;
++    iorp->p2m_removed = false;
+ 
+     hvm_free_ioreq_gfn(s, iorp->gfn);
+     iorp->gfn = INVALID_GFN;
+@@ -175,12 +176,37 @@ static void hvm_remove_ioreq_gfn(struct ioreq_server *s, bool buf)
+ {
+     struct domain *d = s->target;
+     struct ioreq_page *iorp = buf ? &s->bufioreq : &s->ioreq;
++    p2m_type_t p2mt;
++    mfn_t mfn;
++    int rc;
+ 
+     if ( gfn_eq(iorp->gfn, INVALID_GFN) )
+         return;
+ 
+-    if ( p2m_remove_page(d, iorp->gfn, page_to_mfn(iorp->page), 0) )
++    /*
++     * Verify under the P2M lock that the GFN still maps iorp->page as an
++     * allocated RAM page before removing it.  Otherwise a concurrent
++     * guest_remove_page() may have cleared PGC_allocated, and re-adding the
++     * MFN in hvm_add_ioreq_gfn() would leave a freed page mapped in the P2M.
++     */
++    mfn = get_gfn_query(d, gfn_x(iorp->gfn), &p2mt);
++    if ( !p2m_is_ram(p2mt) ||
++         !mfn_eq(mfn, page_to_mfn(iorp->page)) ||
++         !(iorp->page->count_info & PGC_allocated) )
++    {
++        put_gfn(d, gfn_x(iorp->gfn));
++        domain_crash(d);
++        return;
++    }
++
++    rc = p2m_remove_page(d, iorp->gfn, mfn, 0);
++    put_gfn(d, gfn_x(iorp->gfn));
++
++    if ( rc )
+         domain_crash(d);
++    else
++        iorp->p2m_removed = true;
++
+     clear_page(iorp->va);
+ }
+ 
+@@ -193,8 +219,15 @@ static int hvm_add_ioreq_gfn(struct ioreq_server *s, bool buf)
+     if ( gfn_eq(iorp->gfn, INVALID_GFN) )
+         return 0;
+ 
++    if ( !iorp->p2m_removed )
++        return 0;
++
+     clear_page(iorp->va);
+ 
++    iorp->p2m_removed = false;
++    if ( !(iorp->page->count_info & PGC_allocated) )
++        return -EINVAL;
++
+     rc = p2m_add_page(d, iorp->gfn, page_to_mfn(iorp->page), 0, p2m_ram_rw);
+     if ( rc == 0 )
+         paging_mark_pfn_dirty(d, _pfn(gfn_x(iorp->gfn)));
+diff --git a/xen/common/ioreq.c b/xen/common/ioreq.c
+index f5fd30c..0eb0135 100644
+--- a/xen/common/ioreq.c
++++ b/xen/common/ioreq.c
+@@ -763,6 +763,13 @@ static int ioreq_server_get_info(struct domain *d, ioservid_t id,
+ 
+     if ( ioreq_gfn || bufioreq_gfn )
+     {
++        if ( s->enabled &&
++             (!s->ioreq.page || (HANDLE_BUFIOREQ(s) && !s->bufioreq.page)) )
++        {
++            rc = -EBUSY;
++            goto out;
++        }
++
+         rc = arch_ioreq_server_map_pages(s);
+         if ( rc )
+             goto out;
+diff --git a/xen/include/xen/ioreq.h b/xen/include/xen/ioreq.h
+index e86f086..1cd8772 100644
+--- a/xen/include/xen/ioreq.h
++++ b/xen/include/xen/ioreq.h
+@@ -27,6 +27,7 @@ struct ioreq_page {
+     gfn_t gfn;
+     struct page_info *page;
+     void *va;
++    bool p2m_removed;
+ };
+ 
+ struct ioreq_vcpu {
