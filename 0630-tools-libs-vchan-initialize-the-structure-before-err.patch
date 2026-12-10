@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: faycalbaklouti <133955468+faycalbaklouti@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 01:41:01 +0000
+Subject: [PATCH] tools/libs/vchan: initialize the structure before error paths
+
+libxenvchan_server_init() allocates its structure with malloc() and
+sets only some fields before init_evt_srv() and init_gnt_srv(). When
+one of them fails, libxenvchan_close() runs on the partly initialized
+structure:
+
+- close_xs_srv(), called since commit 3ab6ea992b0e, tests and frees
+  xs_path, which is set only later, by init_xs_srv();
+- if the event channel or the shared control page cannot be set up,
+  the ring orders are already set but the ring buffers are not, and
+  libxenvchan_close() unmaps them.
+
+The caller can then crash instead of getting NULL back. This happens
+when the domain cannot share more pages, for example when it reached
+the gntalloc limit (the kernel default is 1024 pages). In a Qubes OS
+4.3 qube with Fedora's Xen 4.21.2 libraries, with that limit and one
+qrexec call with 1 MiB rings (513 pages) open, a second such call
+exits with SIGSEGV when the new structure holds old heap data
+(MALLOC_PERTURB_=165) instead of failing cleanly. A direct
+libxenvchan_server_init() call, with the gntalloc limit below the pages
+already shared so that no page can be shared, gets SIGSEGV even
+without MALLOC_PERTURB_. With this change, both fail cleanly: the call
+returns NULL.
+
+Allocate the structure with calloc(), in libxenvchan_client_init() too,
+where "blocking" and "server_persist" were never set either, and unmap
+only ring buffers that were mapped.
+
+Fixes: 1a16a3351ff2 ("libvchan: interdomain communications library")
+Fixes: 3ab6ea992b0e ("tools: remove xenstore entries on vchan server closure")
+---
+ tools/libs/vchan/init.c | 4 ++--
+ tools/libs/vchan/io.c   | 4 ++--
+ 2 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/tools/libs/vchan/init.c b/tools/libs/vchan/init.c
+index a081dd4c9a..463507a942 100644
+--- a/tools/libs/vchan/init.c
++++ b/tools/libs/vchan/init.c
+@@ -335,7 +335,7 @@ struct libxenvchan *libxenvchan_server_init(struct xentoollog_logger *logger,
+ 	if (left_min > MAX_RING_SIZE || right_min > MAX_RING_SIZE)
+ 		return 0;
+ 
+-	ctrl = malloc(sizeof(*ctrl));
++	ctrl = calloc(1, sizeof(*ctrl));
+ 	if (!ctrl)
+ 		return 0;
+ 
+@@ -413,7 +413,7 @@ fail:
+ struct libxenvchan *libxenvchan_client_init(struct xentoollog_logger *logger,
+                                             int domain, const char* xs_path)
+ {
+-	struct libxenvchan *ctrl = malloc(sizeof(struct libxenvchan));
++	struct libxenvchan *ctrl = calloc(1, sizeof(struct libxenvchan));
+ 	struct xs_handle *xs = NULL;
+ 	char buf[64];
+ 	char *ref;
+diff --git a/tools/libs/vchan/io.c b/tools/libs/vchan/io.c
+index 9339e97c79..c6996fb4f4 100644
+--- a/tools/libs/vchan/io.c
++++ b/tools/libs/vchan/io.c
+@@ -361,10 +361,10 @@ void libxenvchan_close(struct libxenvchan *ctrl)
+ {
+ 	if (!ctrl)
+ 		return;
+-	if (ctrl->read.order >= PAGE_SHIFT)
++	if (ctrl->read.buffer && ctrl->read.order >= PAGE_SHIFT)
+ 		xengntshr_unshare(ctrl->gntshr, ctrl->read.buffer,
+ 				1 << (ctrl->read.order - PAGE_SHIFT));
+-	if (ctrl->write.order >= PAGE_SHIFT)
++	if (ctrl->write.buffer && ctrl->write.order >= PAGE_SHIFT)
+ 		xengntshr_unshare(ctrl->gntshr, ctrl->write.buffer,
+ 				1 << (ctrl->write.order - PAGE_SHIFT));
+ 	if (ctrl->ring) {
+-- 
+2.43.0
+
