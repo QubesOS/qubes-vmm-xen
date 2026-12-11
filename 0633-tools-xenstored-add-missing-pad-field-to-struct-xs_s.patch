@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: faycalbaklouti <133955468+faycalbaklouti@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 10:29:02 +0000
+Subject: [PATCH] tools/xenstored: add missing pad field to struct
+ xs_state_watch_ext
+
+docs/designs/xenstore-migration.md specifies a 2 byte pad field between
+depth and the watch path in the WATCH_DATA_EXTENDED record, but struct
+xs_state_watch_ext doesn't have it. sizeof() of the structure is 12,
+while offsetof(data) is 10. Since commit 6b30eca0e388 the writer emits
+12 bytes (including 2 uninitialized bytes) before the path, while the
+reader still takes the path from offset 10. So every watch with a depth
+is restored with a corrupted path and token after live update, and
+xenstored aborts if the corrupted path can't be parsed.
+
+Add the pad field and zero it when writing. Records written by an
+unfixed xenstored already have the path at offset 12, so they are read
+correctly by the fixed one.
+
+While at it, saturate depth at 0xffff when writing, which the migration
+document defines as "unlimited", and map it back on restore. A depth
+larger than 65535 would otherwise be truncated to a small value.
+
+Fixes: db98de120cb8 ("tools/xenstored: add depth information to watches")
+Fixes: 6b30eca0e388 ("tools/xenstored: fix live update with watches specifying depth")
+---
+ tools/xenstored/watch.c          | 7 +++++--
+ tools/xenstored/xenstore_state.h | 1 +
+ 2 files changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/tools/xenstored/watch.c b/tools/xenstored/watch.c
+index 7097ab0..bc1f215 100644
+--- a/tools/xenstored/watch.c
++++ b/tools/xenstored/watch.c
+@@ -339,7 +339,9 @@ const char *dump_state_watches(FILE *fp, struct connection *conn,
+ 			swe.conn_id = conn_id;
+ 			swe.path_length = path_len;
+ 			swe.token_length = token_len;
+-			swe.depth = watch->depth;
++			swe.depth = (watch->depth < UINT16_MAX)
++				    ? watch->depth : UINT16_MAX;
++			swe.pad = 0;
+ 		} else {
+ 			head.type = XS_STATE_TYPE_WATCH;
+ 			head.length = sizeof(sw);
+@@ -408,7 +410,8 @@ void read_state_watch_ext(const void *ctx, const void *state)
+ 	const struct xs_state_watch_ext *swe = state;
+ 
+ 	process_state_watch(ctx, swe->conn_id, (char *)swe->data,
+-			    (char *)swe->data + swe->path_length, swe->depth);
++			    (char *)swe->data + swe->path_length,
++			    (swe->depth == UINT16_MAX) ? -1 : swe->depth);
+ }
+ 
+ /*
+diff --git a/tools/xenstored/xenstore_state.h b/tools/xenstored/xenstore_state.h
+index 3fd97d6..17a6920 100644
+--- a/tools/xenstored/xenstore_state.h
++++ b/tools/xenstored/xenstore_state.h
+@@ -109,6 +109,7 @@ struct xs_state_watch_ext {
+     uint16_t token_length;  /* Number of bytes of watch token (incl. 0). */
+     uint16_t depth;         /* Number of directory levels below watched path */
+                             /* to consider for a match. */
++    uint16_t pad;           /* Must be zero. */
+     uint8_t data[];         /* Path bytes, token bytes, 0-7 pad bytes. */
+ };
+ 
+-- 
+2.43.0
+

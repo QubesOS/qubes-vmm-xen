@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: faycalbaklouti <133955468+faycalbaklouti@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 10:29:02 +0000
+Subject: [PATCH] tools/xenstored: charge queued watch events before scanning
+ for duplicates
+
+send_event() walks the whole out_list of the connection to drop an
+identical pending event before it checks the memory quota, and each
+queued event is charged only its payload plus the 16 byte header.
+Watch events are not limited by the outstanding request quota. A guest
+that stops reading its ring and commits a transaction touching 600
+nodes below 127 of its own watches gets about 76,000 events queued by a
+single XS_TRANSACTION_END. The quadratic scan then blocks the single
+threaded daemon for about 30 seconds (measured with -O2), and the queue
+uses about 20 MiB of heap at less than 2 MiB of ACC_MEM.
+
+Charge the size of struct buffered_data plus a fixed allocation
+overhead for each queued event, do so before the duplicate scan, and
+use the default buffer for short events. With the default quota this
+limits the number of events a guest can have queued, and so the length
+of the scan, to a few thousand. Also set watch_event for watch events
+restored after live update, so they take part in the duplicate check.
+
+Fixes: b5c0bdb96d ("tools/xenstore: don't buffer multiple identical watch events")
+---
+ tools/xenstored/core.c | 64 ++++++++++++++++++++++++++++++------------
+ 1 file changed, 46 insertions(+), 18 deletions(-)
+
+diff --git a/tools/xenstored/core.c b/tools/xenstored/core.c
+index 769e2c1..eb74482 100644
+--- a/tools/xenstored/core.c
++++ b/tools/xenstored/core.c
+@@ -178,6 +178,29 @@ uint64_t get_now_msec(void)
+ 	return now_ts.tv_sec * 1000 + now_ts.tv_nsec / 1000000;
+ }
+ 
++/*
++ * Memory charged to ACC_MEM for a queued struct buffered_data.
++ * Watch events are not counted as outstanding requests, so ACC_MEM is the
++ * only limit for them. Charge the structure and the allocator overhead, too,
++ * as they are much larger than a typical event payload. This also bounds the
++ * cost of the duplicate check in send_event().
++ */
++#define WATCH_EVENT_OVERHEAD	256
++
++static unsigned int watch_event_acc(unsigned int len)
++{
++	return sizeof(struct buffered_data) + WATCH_EVENT_OVERHEAD +
++	       ((len > DEFAULT_BUFFER_SIZE) ? len : 0);
++}
++
++static int buffered_data_acc(const struct buffered_data *bd)
++{
++	if (bd->hdr.msg.type == XS_WATCH_EVENT)
++		return watch_event_acc(bd->hdr.msg.len);
++
++	return bd->hdr.msg.len + sizeof(bd->hdr);
++}
++
+ /*
+  * Remove a struct buffered_data from the list of outgoing data.
+  * A struct buffered_data related to a request having caused watch events to be
+@@ -211,8 +234,7 @@ static void free_buffered_data(struct buffered_data *out,
+ 		}
+ 	}
+ 
+-	domain_memory_add_nochk(conn, conn->id,
+-				-out->hdr.msg.len - sizeof(out->hdr));
++	domain_memory_add_nochk(conn, conn->id, -buffered_data_acc(out));
+ 
+ 	if (out->hdr.msg.type == XS_WATCH_EVENT) {
+ 		req = out->pend.req;
+@@ -1132,22 +1154,28 @@ void send_event(struct buffered_data *req, struct connection *conn,
+ 		const char *path, const char *token)
+ {
+ 	struct buffered_data *bdata, *bd;
+-	unsigned int len;
++	unsigned int len, acc;
+ 
+ 	len = strlen(path) + 1 + strlen(token) + 1;
+ 	/* Don't try to send over-long events. */
+ 	if (len > XENSTORE_PAYLOAD_MAX)
+ 		return;
+ 
++	/* Check quota first, it limits the length of the scan below. */
++	acc = watch_event_acc(len);
++	if (domain_memory_add_chk(conn, conn->id, acc))
++		return;
++
+ 	bdata = new_buffer(conn);
+ 	if (!bdata)
+-		return;
++		goto drop;
+ 
+-	bdata->buffer = talloc_array(bdata, char, len);
+-	if (!bdata->buffer) {
+-		talloc_free(bdata);
+-		return;
+-	}
++	if (len <= DEFAULT_BUFFER_SIZE)
++		bdata->buffer = bdata->default_buffer;
++	else
++		bdata->buffer = talloc_array(bdata, char, len);
++	if (!bdata->buffer)
++		goto drop;
+ 	strcpy(bdata->buffer, path);
+ 	strcpy(bdata->buffer + strlen(path) + 1, token);
+ 	bdata->hdr.msg.type = XS_WATCH_EVENT;
+@@ -1163,17 +1191,11 @@ void send_event(struct buffered_data *req, struct connection *conn,
+ 			    !memcmp(bdata->buffer, bd->buffer, len)) {
+ 				trace("dropping duplicate watch %s %s for domain %u\n",
+ 				      path, token, conn->id);
+-				talloc_free(bdata);
+-				return;
++				goto drop;
+ 			}
+ 		}
+ 	}
+ 
+-	if (domain_memory_add_chk(conn, conn->id, len + sizeof(bdata->hdr))) {
+-		talloc_free(bdata);
+-		return;
+-	}
+-
+ 	if (timeout_watch_event_msec && domain_is_unprivileged(conn)) {
+ 		bdata->timeout_msec = get_now_msec() + timeout_watch_event_msec;
+ 		if (!conn->timeout_msec)
+@@ -1188,6 +1210,11 @@ void send_event(struct buffered_data *req, struct connection *conn,
+ 	/* Queue for later transmission. */
+ 	list_add_tail(&bdata->list, &conn->out_list);
+ 	bdata->on_out_list = true;
++	return;
++
++ drop:
++	domain_memory_add_nochk(conn, conn->id, -(int)acc);
++	talloc_free(bdata);
+ }
+ 
+ /* Some routines (write, mkdir, etc) just need a non-error return */
+@@ -3157,7 +3184,8 @@ static void add_buffered_data(struct buffered_data *bdata,
+ 		barf("error restoring buffered data");
+ 
+ 	memcpy(bdata->buffer, data, len);
+-	if (bdata->hdr.msg.type == XS_WATCH_EVENT && timeout_watch_event_msec &&
++	bdata->watch_event = (bdata->hdr.msg.type == XS_WATCH_EVENT);
++	if (bdata->watch_event && timeout_watch_event_msec &&
+ 	    domain_is_unprivileged(conn)) {
+ 		bdata->timeout_msec = get_now_msec() + timeout_watch_event_msec;
+ 		if (!conn->timeout_msec)
+@@ -3179,7 +3207,7 @@ static void add_buffered_data(struct buffered_data *bdata,
+ 	 * be smaller. So ignore it. The limit will be applied for any resource
+ 	 * after the state has been fully restored.
+ 	 */
+-	domain_memory_add_nochk(conn, conn->id, len + sizeof(bdata->hdr));
++	domain_memory_add_nochk(conn, conn->id, buffered_data_acc(bdata));
+ }
+ 
+ void read_state_buffered_data(const void *ctx, struct connection *conn,
+-- 
+2.43.0
+
