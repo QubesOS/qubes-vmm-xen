@@ -1,0 +1,251 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: faycalbaklouti <133955468+faycalbaklouti@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 10:34:18 +0000
+Subject: [PATCH] tools/xenconsoled: bound per-file console log growth
+
+Cap each console log file at 64 MiB by default (configurable with
+-m/--log-max-size=BYTES, 0 disables) using fstat() on the open append
+descriptor so both logrotate copytruncate and SIGHUP reopen resume
+logging cleanly while keeping pty forwarding unaffected. Check the
+remaining budget once per timestamped batch and reject negative CLI
+values.
+---
+ tools/console/daemon/io.c   | 103 +++++++++++++++++++++++++++++++++---
+ tools/console/daemon/main.c |  35 +++++++++++-
+ 2 files changed, 129 insertions(+), 9 deletions(-)
+
+diff --git a/tools/console/daemon/io.c b/tools/console/daemon/io.c
+index b6c46d1..b0b743f 100644
+--- a/tools/console/daemon/io.c
++++ b/tools/console/daemon/io.c
+@@ -39,7 +39,10 @@
+ #include <sys/mman.h>
+ #include <time.h>
+ #include <assert.h>
++#include <limits.h>
++#include <stdint.h>
+ #include <sys/types.h>
++#include <sys/stat.h>
+ #if defined(__NetBSD__) || defined(__OpenBSD__)
+ #include <util.h>
+ #elif defined(__linux__)
+@@ -68,6 +71,7 @@ extern int log_time_guest;
+ extern char *log_dir;
+ extern int discard_overflowed_data;
+ extern int replace_escape;
++extern uint64_t log_max_size;
+ 
+ static int log_time_hv_needts = 1;
+ static int log_time_guest_needts = 1;
+@@ -238,7 +242,39 @@ static void do_replace_escape(const char *src, char *dest, int len)
+ 	}
+ }
+ 
+-static int write_all(int fd, const char* buf, size_t len)
++static int clamp_log_write(int fd, size_t *budget)
++{
++	struct stat st;
++	uint64_t used, avail;
++
++	if (!log_max_size) {
++		*budget = SIZE_MAX;
++		return 0;
++	}
++
++	if (fstat(fd, &st) < 0)
++		return -1;
++	if (st.st_size < 0) {
++		errno = EIO;
++		return -1;
++	}
++
++	used = (uint64_t)st.st_size;
++	if (used >= log_max_size) {
++		*budget = 0;
++		return 0;
++	}
++
++	avail = log_max_size - used;
++#if UINT64_MAX > SIZE_MAX
++	if (avail > SIZE_MAX)
++		avail = SIZE_MAX;
++#endif
++	*budget = (size_t)avail;
++	return 0;
++}
++
++static int write_all_raw(int fd, const char *buf, size_t len)
+ {
+ 	while (len) {
+ 		ssize_t ret;
+@@ -265,26 +301,79 @@ static int write_all(int fd, const char* buf, size_t len)
+ 	return 0;
+ }
+ 
++static int write_all(int fd, const char* buf, size_t len)
++{
++	size_t budget;
++
++	if (!len)
++		return 0;
++	if (clamp_log_write(fd, &budget) < 0)
++		return -1;
++	if (!budget)
++		return 0;
++	if (len > budget)
++		len = budget;
++
++	return write_all_raw(fd, buf, len);
++}
++
+ static int write_with_timestamp(int fd, const char *data, size_t sz,
+ 				int *needts)
+ {
+ 	char ts[32];
+-	time_t now = time(NULL);
+-	const struct tm *tmnow = localtime(&now);
+-	size_t tslen = strftime(ts, sizeof(ts), "[%Y-%m-%d %H:%M:%S] ", tmnow);
+-	const char *last_byte = data + sz - 1;
++	time_t now;
++	const struct tm *tmnow;
++	size_t tslen, budget;
++	const char *last_byte;
++
++	if (!sz)
++		return 0;
++	if (clamp_log_write(fd, &budget) < 0)
++		return -1;
++	if (!budget)
++		return 0;
++
++	now = time(NULL);
++	tmnow = localtime(&now);
++	tslen = strftime(ts, sizeof(ts), "[%Y-%m-%d %H:%M:%S] ", tmnow);
++	last_byte = data + sz - 1;
+ 
+ 	while (data <= last_byte) {
+ 		const char *nl = memchr(data, '\n', last_byte + 1 - data);
+ 		int found_nl = (nl != NULL);
++		size_t chunk;
++
+ 		if (!found_nl)
+ 			nl = last_byte;
+ 
+-		if ((*needts && write_all(fd, ts, tslen))
+-		    || write_all(fd, data, nl + 1 - data))
++		if (*needts && tslen) {
++			size_t to_write = tslen > budget ? budget : tslen;
++
++			if (write_all_raw(fd, ts, to_write))
++				return -1;
++			budget -= to_write;
++			if (!budget) {
++				*needts = 1;
++				return 0;
++			}
++		}
++
++		chunk = (size_t)(nl + 1 - data);
++		if (chunk > budget) {
++			if (write_all_raw(fd, data, budget))
++				return -1;
++			*needts = 1;
++			return 0;
++		}
++		if (write_all_raw(fd, data, chunk))
+ 			return -1;
++		budget -= chunk;
+ 
+ 		*needts = found_nl;
++		if (!budget) {
++			*needts = 1;
++			return 0;
++		}
+ 		data = nl + 1;
+ 		if (found_nl) {
+ 			// If we printed a newline, strip all \r following it
+diff --git a/tools/console/daemon/main.c b/tools/console/daemon/main.c
+index aac7233..1206349 100644
+--- a/tools/console/daemon/main.c
++++ b/tools/console/daemon/main.c
+@@ -23,6 +23,8 @@
+ #include <errno.h>
+ #include <unistd.h>
+ #include <string.h>
++#include <limits.h>
++#include <stdint.h>
+ #include <signal.h>
+ #include <sys/types.h>
+ #include <sys/resource.h>
+@@ -40,6 +42,27 @@ int log_time_guest = 0;
+ char *log_dir = NULL;
+ int discard_overflowed_data = 1;
+ int replace_escape = 0;
++uint64_t log_max_size = 64ULL * 1024 * 1024;
++
++static int parse_log_max_size(const char *arg, uint64_t *out)
++{
++	char *end;
++	unsigned long long size;
++
++	if (!arg || arg[0] < '0' || arg[0] > '9')
++		return -1;
++
++	errno = 0;
++	size = strtoull(arg, &end, 10);
++	if (errno || end == arg || *end)
++		return -1;
++#if ULLONG_MAX > UINT64_MAX
++	if (size > UINT64_MAX)
++		return -1;
++#endif
++	*out = (uint64_t)size;
++	return 0;
++}
+ 
+ static void handle_hup(int sig)
+ {
+@@ -48,8 +71,9 @@ static void handle_hup(int sig)
+ 
+ static void usage(char *name)
+ {
+-	printf("Usage: %s [-h] [-V] [-v] [-i] [--log=none|guest|hv|all] [--log-dir=DIR] [--pid-file=PATH] [-t, --timestamp=none|guest|hv|all] [-o, --overflow-data=discard|keep] [--replace-escape]\n", name);
++	printf("Usage: %s [-h] [-V] [-v] [-i] [--log=none|guest|hv|all] [--log-dir=DIR] [--pid-file=PATH] [-t, --timestamp=none|guest|hv|all] [-o, --overflow-data=discard|keep] [--replace-escape] [-m, --log-max-size=BYTES]\n", name);
+ 	printf("  --replace-escape  - replace ESC character with dot when writing console log\n");
++	printf("  -m, --log-max-size=BYTES - cap each log file at BYTES (default 67108864, 0 disables)\n");
+ }
+ 
+ static void version(char *name)
+@@ -94,7 +118,7 @@ static void increase_fd_limit(void)
+ 
+ int main(int argc, char **argv)
+ {
+-	const char *sopts = "hVvit:o:";
++	const char *sopts = "hVvit:o:m:";
+ 	struct option lopts[] = {
+ 		{ "help", 0, 0, 'h' },
+ 		{ "version", 0, 0, 'V' },
+@@ -106,6 +130,7 @@ int main(int argc, char **argv)
+ 		{ "timestamp", 1, 0, 't' },
+ 		{ "overflow-data", 1, 0, 'o'},
+ 		{ "replace-escape", 0, 0, 'e'},
++		{ "log-max-size", 1, 0, 'm'},
+ 		{ 0 },
+ 	};
+ 	bool is_interactive = false;
+@@ -173,6 +198,12 @@ int main(int argc, char **argv)
+ 		case 'e':
+ 			replace_escape = 1;
+ 			break;
++		case 'm':
++			if (parse_log_max_size(optarg, &log_max_size) < 0) {
++				fprintf(stderr, "Invalid log-max-size argument\n");
++				exit(EINVAL);
++			}
++			break;
+ 		case '?':
+ 			fprintf(stderr,
+ 				"Try `%s --help' for more information\n",
+-- 
+2.43.0
+

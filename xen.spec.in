@@ -139,6 +139,7 @@ Patch0626: 0626-libxl_pci-Pass-power_mgmt-via-QMP.patch
 Patch0627: 0627-python-avoid-conflicting-_FORTIFY_SOURCE-values.patch
 Patch0628: 0628-libxl-extend-IGD-check.patch
 Patch0629: 0629-libxl-do-not-consider-IGD-VF-a-VGA-passthru.patch
+Patch0634: 0634-tools-xenconsoled-bound-per-file-console-log-growth.patch
 
 # Qubes specific patches
 Patch1000: 1000-Do-not-access-network-during-the-build.patch
