@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: faycalbaklouti <133955468+faycalbaklouti@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 06:30:00 +0000
+Subject: [PATCH] libvchan: fix cleanup after server init failure
+
+libxenvchan_server_init() allocates its structure with malloc(). If
+setting up the event channel or sharing the first page fails, the ring
+orders still hold the requested sizes, so libxenvchan_close() unshares
+ring buffers that were never set. Only the last init step sets xs_path,
+but libxenvchan_close() frees it after any failure. The caller can then
+crash instead of getting NULL back, for example when the domain can't
+share more grant pages.
+
+Allocate the server structure with calloc(), and unshare a ring buffer
+only if it is set.
+
+Fixes: 1a16a3351ff2 ("libvchan: interdomain communications library")
+Fixes: 3ab6ea992b0e ("tools: remove xenstore entries on vchan server closure")
+---
+ tools/libs/vchan/init.c | 2 +-
+ tools/libs/vchan/io.c   | 4 ++--
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/tools/libs/vchan/init.c b/tools/libs/vchan/init.c
+index a081dd4c9a..2fedf54bcb 100644
+--- a/tools/libs/vchan/init.c
++++ b/tools/libs/vchan/init.c
+@@ -335,7 +335,7 @@ struct libxenvchan *libxenvchan_server_init(struct xentoollog_logger *logger,
+ 	if (left_min > MAX_RING_SIZE || right_min > MAX_RING_SIZE)
+ 		return 0;
+ 
+-	ctrl = malloc(sizeof(*ctrl));
++	ctrl = calloc(1, sizeof(*ctrl));
+ 	if (!ctrl)
+ 		return 0;
+ 
+diff --git a/tools/libs/vchan/io.c b/tools/libs/vchan/io.c
+index 9339e97c79..e6d2e75eeb 100644
+--- a/tools/libs/vchan/io.c
++++ b/tools/libs/vchan/io.c
+@@ -361,10 +361,10 @@ void libxenvchan_close(struct libxenvchan *ctrl)
+ {
+ 	if (!ctrl)
+ 		return;
+-	if (ctrl->read.order >= PAGE_SHIFT)
++	if (ctrl->read.order >= PAGE_SHIFT && ctrl->read.buffer)
+ 		xengntshr_unshare(ctrl->gntshr, ctrl->read.buffer,
+ 				1 << (ctrl->read.order - PAGE_SHIFT));
+-	if (ctrl->write.order >= PAGE_SHIFT)
++	if (ctrl->write.order >= PAGE_SHIFT && ctrl->write.buffer)
+ 		xengntshr_unshare(ctrl->gntshr, ctrl->write.buffer,
+ 				1 << (ctrl->write.order - PAGE_SHIFT));
+ 	if (ctrl->ring) {
+-- 
+2.43.0
+
