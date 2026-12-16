@@ -14,7 +14,7 @@ diff --git a/xen/common/domctl.c b/xen/common/domctl.c
 index ea16b759109e..3ed121725089 100644
 --- a/xen/common/domctl.c
 +++ b/xen/common/domctl.c
-@@ -414,32 +414,22 @@ long do_domctl(XEN_GUEST_HANDLE_PARAM(xen_domctl_t) u_domctl)
+@@ -414,32 +414,25 @@ long do_domctl(XEN_GUEST_HANDLE_PARAM(xen_domctl_t) u_domctl)
      case XEN_DOMCTL_createdomain:
      {
          domid_t        dom;
@@ -44,18 +44,21 @@ index ea16b759109e..3ed121725089 100644
 -
 -            rover = dom;
 +        /* Refuse explicit domid via op->domain */
++        ret = -EINVAL;
 +        if ( (op->domain > 0) && (op->domain < DOMID_FIRST_RESERVED) )
-+            return -EINVAL;
++            break;
 +
++        ret = -ENOMEM;
 +        if ( rover >= DOMID_FIRST_RESERVED ) {
 +            printk(XENLOG_ERR
 +                   "domctl: out of available domid values, reboot the system\n");
-+            return -ENOMEM;
++            break;
          }
  
 +        dom = rover++;
++        ret = -EEXIST;
 +        if ( ! is_free_domid(dom) )
-+            return -EEXIST;
++            break;
 +
          d = domain_create(dom, &op->u.createdomain, false);
          if ( IS_ERR(d) )
