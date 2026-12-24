@@ -4,23 +4,43 @@ Date: Fri, 26 Apr 2013 14:40:05 +0200
 Subject: [PATCH] libvchan: use xengntshr_unshare instead of munmap directly
 
 Signed-off-by: Marek Marczykowski <marmarek@invisiblethingslab.com>
+[faycalbaklouti <uugzozefng@proton.me>: allocate the server structure
+with calloc() and unshare a ring buffer only if its pointer is non-NULL.
+Cleanup after a failed server init no longer reads uninitialized fields.]
 ---
- tools/libs/vchan/io.c | 6 ++++--
- 1 file changed, 4 insertions(+), 2 deletions(-)
+ tools/libs/vchan/init.c |  2 +-
+ tools/libs/vchan/io.c   | 10 ++++++----
+ 2 files changed, 7 insertions(+), 5 deletions(-)
 
+diff --git a/tools/libs/vchan/init.c b/tools/libs/vchan/init.c
+index a081dd4c9ab0..2fedf54bcb1d 100644
+--- a/tools/libs/vchan/init.c
++++ b/tools/libs/vchan/init.c
+@@ -335,7 +335,7 @@ struct libxenvchan *libxenvchan_server_init(struct xentoollog_logger *logger,
+ 	if (left_min > MAX_RING_SIZE || right_min > MAX_RING_SIZE)
+ 		return 0;
+ 
+-	ctrl = malloc(sizeof(*ctrl));
++	ctrl = calloc(1, sizeof(*ctrl));
+ 	if (!ctrl)
+ 		return 0;
+ 
 diff --git a/tools/libs/vchan/io.c b/tools/libs/vchan/io.c
-index 1f201ad554f2..9339e97c79d0 100644
+index 1f201ad554f2..e6d2e75eebe3 100644
 --- a/tools/libs/vchan/io.c
 +++ b/tools/libs/vchan/io.c
-@@ -362,9 +362,11 @@ void libxenvchan_close(struct libxenvchan *ctrl)
+@@ -361,10 +361,12 @@ void libxenvchan_close(struct libxenvchan *ctrl)
+ {
  	if (!ctrl)
  		return;
- 	if (ctrl->read.order >= PAGE_SHIFT)
+-	if (ctrl->read.order >= PAGE_SHIFT)
 -		munmap(ctrl->read.buffer, 1 << ctrl->read.order);
+-	if (ctrl->write.order >= PAGE_SHIFT)
+-		munmap(ctrl->write.buffer, 1 << ctrl->write.order);
++	if (ctrl->read.order >= PAGE_SHIFT && ctrl->read.buffer)
 +		xengntshr_unshare(ctrl->gntshr, ctrl->read.buffer,
 +				1 << (ctrl->read.order - PAGE_SHIFT));
- 	if (ctrl->write.order >= PAGE_SHIFT)
--		munmap(ctrl->write.buffer, 1 << ctrl->write.order);
++	if (ctrl->write.order >= PAGE_SHIFT && ctrl->write.buffer)
 +		xengntshr_unshare(ctrl->gntshr, ctrl->write.buffer,
 +				1 << (ctrl->write.order - PAGE_SHIFT));
  	if (ctrl->ring) {
