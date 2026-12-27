@@ -1,0 +1,397 @@
+From 3aaee1f35c732097d0368450df66a7e5878efc51 Mon Sep 17 00:00:00 2001
+From: faycalbaklouti <133955468+faycalbaklouti@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 19:14:50 +0000
+Subject: [PATCH] libxl: add and remove the stubdomain's vif on NIC hotplug
+
+An HVM using an emulated NIC in a stubdomain can keep sending through
+its old backend after a live backend change.  The emulated NIC sends
+through the vif of the stubdomain.  libxl creates that vif only when
+it starts the stubdomain, and hotplug updates only the guest's vif.
+Qubes OS hits this when the user changes the net qube of a running HVM
+whose guest drives the emulated NIC (guests that unplug it at boot use
+their PV vif instead):
+https://github.com/QubesOS/qubes-issues/issues/6829
+
+Remove the matching stubdomain vif, looked up in xenstore, before the
+guest's vif.  On a hotplug add, copy the NIC to the stubdomain after
+libxl assigns the guest's devid, replacing any vif an older toolstack
+left at that devid.  The stubdomain's operations do not update the
+JSON config, since a stubdomain has none of its own.  If adding the
+stubdomain vif fails, try to remove the vifs this operation created
+and return the original error.  Domain creation and destruction are
+unchanged.
+---
+No Signed-off-by: this patch was written with AI assistance by an
+anonymous contributor who cannot certify the Developer's Certificate of
+Origin.  A maintainer who takes it over needs to review it and add their
+own Signed-off-by before it goes to xen-devel.
+
+ tools/libs/light/libxl_dm.c       |  21 ++-
+ tools/libs/light/libxl_internal.h |   7 +
+ tools/libs/light/libxl_nic.c      | 278 +++++++++++++++++++++++++++++-
+ 3 files changed, 297 insertions(+), 9 deletions(-)
+
+diff --git a/tools/libs/light/libxl_dm.c b/tools/libs/light/libxl_dm.c
+index ff8ddee..9257090 100644
+--- a/tools/libs/light/libxl_dm.c
++++ b/tools/libs/light/libxl_dm.c
+@@ -2089,6 +2089,17 @@ static int libxl__build_device_model_args(libxl__gc *gc,
+     }
+ }
+ 
++void libxl__dm_vif_from_hvm_guest_nic(libxl__gc *gc,
++                                      const libxl_device_nic *guest_nic,
++                                      libxl_device_nic *dm_nic_r)
++{
++    *dm_nic_r = *guest_nic;
++    dm_nic_r->nictype = LIBXL_NIC_TYPE_VIF;
++    if (dm_nic_r->ifname)
++        dm_nic_r->ifname = GCSPRINTF("%s" TAP_DEVICE_SUFFIX,
++                                     dm_nic_r->ifname);
++}
++
+ static void libxl__dm_vifs_from_hvm_guest_config(libxl__gc *gc,
+                                     libxl_domain_config * const guest_config,
+                                     libxl_domain_config *dm_config)
+@@ -2097,13 +2108,9 @@ static void libxl__dm_vifs_from_hvm_guest_config(libxl__gc *gc,
+ 
+     GCNEW_ARRAY(dm_config->nics, nr);
+ 
+-    for (i=0; i<nr; i++) {
+-        dm_config->nics[i] = guest_config->nics[i];
+-        dm_config->nics[i].nictype = LIBXL_NIC_TYPE_VIF;
+-        if (dm_config->nics[i].ifname)
+-            dm_config->nics[i].ifname = GCSPRINTF("%s" TAP_DEVICE_SUFFIX,
+-                                                  dm_config->nics[i].ifname);
+-    }
++    for (i=0; i<nr; i++)
++        libxl__dm_vif_from_hvm_guest_nic(gc, &guest_config->nics[i],
++                                         &dm_config->nics[i]);
+ 
+     dm_config->num_nics = nr;
+ }
+diff --git a/tools/libs/light/libxl_internal.h b/tools/libs/light/libxl_internal.h
+index 96d14f5..0ee2078 100644
+--- a/tools/libs/light/libxl_internal.h
++++ b/tools/libs/light/libxl_internal.h
+@@ -3035,6 +3035,9 @@ _hidden void libxl__initiate_device_generic_remove(libxl__egc *egc,
+ _hidden void libxl__initiate_device_usbctrl_remove(libxl__egc *egc,
+                                                    libxl__ao_device *aodev);
+ 
++_hidden void libxl__initiate_device_nic_remove(libxl__egc *egc,
++                                               libxl__ao_device *aodev);
++
+ /*
+  * libxl__get_hotplug_script_info returns the args and env that should
+  * be passed to the hotplug script for the requested device.
+@@ -4187,6 +4190,10 @@ typedef struct {
+ 
+ _hidden void libxl__spawn_stub_dm(libxl__egc *egc, libxl__stub_dm_spawn_state*);
+ 
++/* The stubdomain's vif that carries the guest's emulated NIC traffic */
++_hidden void libxl__dm_vif_from_hvm_guest_nic(libxl__gc *gc,
++    const libxl_device_nic *guest_nic, libxl_device_nic *dm_nic_r);
++
+ _hidden char *libxl__stub_dm_name(libxl__gc *gc, const char * guest_name);
+ 
+ /* Qdisk backend launch helpers */
+diff --git a/tools/libs/light/libxl_nic.c b/tools/libs/light/libxl_nic.c
+index 300a96a..ed8d5c6 100644
+--- a/tools/libs/light/libxl_nic.c
++++ b/tools/libs/light/libxl_nic.c
+@@ -268,11 +268,285 @@ static int libxl__set_xenstore_nic(libxl__gc *gc, uint32_t domid,
+     return 0;
+ }
+ 
++/*
++ * An HVM with a stubdomain has two vifs per nic: its own and the
++ * stubdomain's, which carries the traffic of the emulated NIC.  At
++ * domain creation libxl__spawn_stub_dm() makes the stubdomain's copies;
++ * a hotplugged nic gets its copy here, once the guest's vif has its
++ * devid.  A stubdomain vif of that devid left behind by a toolstack
++ * without this code is replaced.  If the stubdomain add fails, try to
++ * remove the vifs created by this operation.
++ */
++typedef struct {
++    libxl__ao_device *aodev;
++    uint32_t dm_domid;
++    const libxl_device_nic *nic;
++    libxl_device_nic dm_nic;
++    libxl__device dm_dev;
++    libxl__ao_device guest_aodev;
++    libxl__ao_device dm_aodev;
++    int rc;
++} nic_add_state;
++
++typedef struct {
++    libxl__ao_device *aodev;
++    libxl__device dm_dev;
++    libxl__ao_device dm_aodev;
++} nic_remove_state;
++
++static void nic_add_stubdom(libxl__egc *egc,
++                            libxl__ao_device *guest_aodev);
++static void nic_add_stubdom_replaced(libxl__egc *egc,
++                                     libxl__ao_device *dm_aodev);
++static void nic_add_stubdom_vif(libxl__egc *egc, nic_add_state *nas);
++static void nic_add_stubdom_done(libxl__egc *egc,
++                                 libxl__ao_device *dm_aodev);
++static void nic_add_undo(libxl__egc *egc, nic_add_state *nas,
++                         libxl__device *dm_dev);
++static void nic_add_undo_dm_done(libxl__egc *egc,
++                                 libxl__ao_device *dm_aodev);
++static void nic_add_undo_guest(libxl__egc *egc, nic_add_state *nas);
++static void nic_add_undone(libxl__egc *egc, libxl__ao_device *dm_aodev);
++static void nic_remove_guest(libxl__egc *egc, libxl__ao_device *dm_aodev);
++static int libxl__device_from_nic(libxl__gc *gc, uint32_t domid,
++                                  libxl_device_nic *nic,
++                                  libxl__device *device);
++
++/*
++ * The stubdomain's vif of the given devid, as it is in xenstore (its
++ * backend may differ from the guest's).  Returns 1 and fills *dev_r, 0
++ * if there is none, or an error.
++ */
++static int nic_stubdom_vif(libxl__gc *gc, uint32_t dm_domid, int devid,
++                           libxl__device *dev_r)
++{
++    libxl__device probe = { .domid = dm_domid, .devid = devid,
++                            .kind = LIBXL__DEVICE_KIND_VIF };
++    libxl_device_nic nic;
++    int rc;
++
++    rc = libxl__device_exists(gc, XBT_NULL, &probe);
++    if (rc <= 0) return rc;
++
++    rc = libxl_devid_to_device_nic(CTX, dm_domid, devid, &nic);
++    if (!rc)
++        rc = libxl__device_from_nic(gc, dm_domid, &nic, dev_r);
++    libxl_device_nic_dispose(&nic);
++    return rc ? rc : 1;
++}
++
++static void nic_remove_vif(libxl__egc *egc, libxl__ao *ao,
++                           libxl__ao_device *aodev, libxl__device *dev,
++                           libxl__force force,
++                           libxl__device_callback *callback)
++{
++    libxl__prepare_ao_device(ao, aodev);
++    aodev->action = LIBXL__DEVICE_ACTION_REMOVE;
++    aodev->dev = dev;
++    aodev->force = force;
++    aodev->callback = callback;
++    libxl__initiate_device_generic_remove(egc, aodev);
++}
++
+ static void libxl__device_nic_add(libxl__egc *egc, uint32_t domid,
+                                   libxl_device_nic *nic,
+                                   libxl__ao_device *aodev)
+ {
+-    libxl__device_add_async(egc, domid, &libxl__nic_devtype, nic, aodev);
++    STATE_AO_GC(aodev->ao);
++    nic_add_state *nas;
++    uint32_t dm_domid;
++
++    dm_domid = aodev->update_json ? libxl_get_stubdom_id(CTX, domid) : 0;
++    if (!dm_domid) {
++        libxl__device_add_async(egc, domid, &libxl__nic_devtype, nic,
++                                aodev);
++        return;
++    }
++
++    GCNEW(nas);
++    nas->aodev = aodev;
++    nas->dm_domid = dm_domid;
++    nas->nic = nic;
++    libxl__prepare_ao_device(ao, &nas->guest_aodev);
++    nas->guest_aodev.update_json = aodev->update_json;
++    nas->guest_aodev.callback = nic_add_stubdom;
++    libxl__device_add_async(egc, domid, &libxl__nic_devtype, nic,
++                            &nas->guest_aodev);
++}
++
++static void nic_add_stubdom(libxl__egc *egc,
++                            libxl__ao_device *guest_aodev)
++{
++    nic_add_state *nas = CONTAINER_OF(guest_aodev, *nas, guest_aodev);
++    STATE_AO_GC(nas->aodev->ao);
++    libxl__force force = { .flag = LIBXL__FORCE_AUTO };
++    int rc;
++
++    nas->aodev->dev = guest_aodev->dev;
++    if (guest_aodev->rc) {
++        nas->aodev->rc = guest_aodev->rc;
++        nas->aodev->callback(egc, nas->aodev);
++        return;
++    }
++
++    libxl__dm_vif_from_hvm_guest_nic(gc, nas->nic, &nas->dm_nic);
++    /* the guest add resolved backend_domid; a name could resolve anew */
++    nas->dm_nic.backend_domname = NULL;
++
++    rc = nic_stubdom_vif(gc, nas->dm_domid, nas->dm_nic.devid,
++                         &nas->dm_dev);
++    if (!rc) {
++        nic_add_stubdom_vif(egc, nas);
++        return;
++    }
++    if (rc < 0) {
++        nas->rc = rc;
++        nic_add_undo(egc, nas, NULL);
++        return;
++    }
++
++    LOGD(WARN, nas->dm_domid,
++         "stubdomain already has vif %d, replacing it", nas->dm_nic.devid);
++    nic_remove_vif(egc, ao, &nas->dm_aodev, &nas->dm_dev, force,
++                   nic_add_stubdom_replaced);
++}
++
++static void nic_add_stubdom_replaced(libxl__egc *egc,
++                                     libxl__ao_device *dm_aodev)
++{
++    nic_add_state *nas = CONTAINER_OF(dm_aodev, *nas, dm_aodev);
++
++    if (dm_aodev->rc) {
++        nas->rc = dm_aodev->rc;
++        nic_add_undo(egc, nas, NULL);
++        return;
++    }
++
++    nic_add_stubdom_vif(egc, nas);
++}
++
++static void nic_add_stubdom_vif(libxl__egc *egc, nic_add_state *nas)
++{
++    STATE_AO_GC(nas->aodev->ao);
++
++    libxl__prepare_ao_device(ao, &nas->dm_aodev);
++    /* a stubdomain's config is derived from its guest's: no file */
++    nas->dm_aodev.update_json = false;
++    nas->dm_aodev.callback = nic_add_stubdom_done;
++    libxl__device_add_async(egc, nas->dm_domid, &libxl__nic_devtype,
++                            &nas->dm_nic, &nas->dm_aodev);
++}
++
++static void nic_add_stubdom_done(libxl__egc *egc,
++                                 libxl__ao_device *dm_aodev)
++{
++    nic_add_state *nas = CONTAINER_OF(dm_aodev, *nas, dm_aodev);
++
++    if (!dm_aodev->rc) {
++        nas->aodev->rc = 0;
++        nas->aodev->callback(egc, nas->aodev);
++        return;
++    }
++
++    nas->rc = dm_aodev->rc;
++    /* dev is set once the xenstore entries exist */
++    nic_add_undo(egc, nas, dm_aodev->dev);
++}
++
++static void nic_add_undo(libxl__egc *egc, nic_add_state *nas,
++                         libxl__device *dm_dev)
++{
++    STATE_AO_GC(nas->aodev->ao);
++    libxl__force force = { .flag = LIBXL__FORCE_AUTO };
++
++    LOGD(ERROR, nas->aodev->dev->domid,
++         "failed to attach stubdomain vif %d (rc %d), removing guest vif",
++         nas->aodev->dev->devid, nas->rc);
++    if (!dm_dev) {
++        nic_add_undo_guest(egc, nas);
++        return;
++    }
++
++    nic_remove_vif(egc, ao, &nas->dm_aodev, dm_dev, force,
++                   nic_add_undo_dm_done);
++}
++
++static void nic_add_undo_dm_done(libxl__egc *egc,
++                                 libxl__ao_device *dm_aodev)
++{
++    nic_add_state *nas = CONTAINER_OF(dm_aodev, *nas, dm_aodev);
++    STATE_AO_GC(nas->aodev->ao);
++
++    if (dm_aodev->rc)
++        LOGD(ERROR, nas->dm_domid,
++             "failed to remove vif %d during rollback, rc %d",
++             dm_aodev->dev->devid, dm_aodev->rc);
++    nic_add_undo_guest(egc, nas);
++}
++
++static void nic_add_undo_guest(libxl__egc *egc, nic_add_state *nas)
++{
++    STATE_AO_GC(nas->aodev->ao);
++    libxl__force force = { .flag = LIBXL__FORCE_AUTO };
++
++    nic_remove_vif(egc, ao, &nas->dm_aodev, nas->aodev->dev, force,
++                   nic_add_undone);
++}
++
++static void nic_add_undone(libxl__egc *egc, libxl__ao_device *dm_aodev)
++{
++    nic_add_state *nas = CONTAINER_OF(dm_aodev, *nas, dm_aodev);
++    STATE_AO_GC(nas->aodev->ao);
++
++    if (dm_aodev->rc)
++        LOGD(ERROR, nas->aodev->dev->domid,
++             "failed to remove vif %d during rollback, rc %d",
++             nas->aodev->dev->devid, dm_aodev->rc);
++    nas->aodev->rc = nas->rc;
++    nas->aodev->callback(egc, nas->aodev);
++}
++
++/* Remove the stubdomain's vif of the same devid, then the guest's */
++void libxl__initiate_device_nic_remove(libxl__egc *egc,
++                                       libxl__ao_device *aodev)
++{
++    STATE_AO_GC(aodev->ao);
++    nic_remove_state *nrs;
++    uint32_t dm_domid = libxl_get_stubdom_id(CTX, aodev->dev->domid);
++    libxl__device dm_dev;
++    int rc = 0;
++
++    if (dm_domid)
++        rc = nic_stubdom_vif(gc, dm_domid, aodev->dev->devid, &dm_dev);
++    if (!rc) {
++        libxl__initiate_device_generic_remove(egc, aodev);
++        return;
++    }
++    if (rc < 0) {
++        aodev->rc = rc;
++        aodev->callback(egc, aodev);
++        return;
++    }
++
++    GCNEW(nrs);
++    nrs->aodev = aodev;
++    nrs->dm_dev = dm_dev;
++    nic_remove_vif(egc, ao, &nrs->dm_aodev, &nrs->dm_dev, aodev->force,
++                   nic_remove_guest);
++}
++
++static void nic_remove_guest(libxl__egc *egc, libxl__ao_device *dm_aodev)
++{
++    nic_remove_state *nrs = CONTAINER_OF(dm_aodev, *nrs, dm_aodev);
++    libxl__ao_device *aodev = nrs->aodev;
++
++    if (dm_aodev->rc) {
++        aodev->rc = dm_aodev->rc;
++        aodev->callback(egc, aodev);
++        return;
++    }
++
++    libxl__initiate_device_generic_remove(egc, aodev);
+ }
+ 
+ static int libxl__nic_from_xenstore(libxl__gc *gc, const char *libxl_path,
+@@ -548,7 +822,7 @@ static LIBXL_DEFINE_DEVICE_FROM_TYPE(nic)
+ LIBXL_DEFINE_DEVID_TO_DEVICE(nic)
+ LIBXL_DEFINE_DEVICE_ADD(nic)
+ LIBXL_DEFINE_DEVICES_ADD(nic)
+-LIBXL_DEFINE_DEVICE_REMOVE(nic)
++LIBXL_DEFINE_DEVICE_REMOVE_CUSTOM(nic)
+ 
+ DEFINE_DEVICE_TYPE_STRUCT(nic, VIF, nics,
+     .update_config = libxl_device_nic_update_config,
