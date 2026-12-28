@@ -121,6 +121,7 @@ Patch0511: 0511-xsa537.patch
 Patch0512: 0512-xsa538.patch
 Patch0513: 0513-xsa552-4.19-1.patch
 Patch0514: 0514-xsa552-4.19-2.patch
+Patch0515: 0515-xsa553.patch
 
 # Upstreamable patches (600+)
 Patch0600: 0600-libxl-create-writable-error-xenstore-dir.patch
