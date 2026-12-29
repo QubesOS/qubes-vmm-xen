@@ -1,0 +1,126 @@
+From 0edb865af20de1224d843aa5cb6f7d4a8f3e3d6f Mon Sep 17 00:00:00 2001
+From: faycalbaklouti <133955468+faycalbaklouti@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 04:49:56 +0000
+Subject: [PATCH] libxl: only consider 0000:00:02.0 an IGD
+
+Any Intel device of the VGA or Display class counts as an IGD. A
+discrete Intel GPU therefore enables gfx_passthru and igd-passthru
+automatically, and libxl gives its domain and stubdomain access to the
+legacy VGA ports and memory of the host.
+
+The IGD is always at 0000:00:02.0, and QEMU's igd-passthru handling
+assumes that too. Add the address to the vendor and class test, which
+also excludes VFs, and use the test to decide whether to grant the VGA
+and OpRegion access. The old check in
+libxl__grant_vga_iomem_permission() ignored the PCI segment, so a
+device at 0001:00:02.0 got the OpRegion of 0000:00:02.0.
+---
+ tools/libs/light/libxl_pci.c | 59 +++++++++++++++++-------------------
+ 1 file changed, 27 insertions(+), 32 deletions(-)
+
+diff --git a/tools/libs/light/libxl_pci.c b/tools/libs/light/libxl_pci.c
+index eceb8ec4ca..3ad7380560 100644
+--- a/tools/libs/light/libxl_pci.c
++++ b/tools/libs/light/libxl_pci.c
+@@ -618,18 +618,24 @@ out:
+ }
+ 
+ /*
+- * Some devices may need some ways to work well. Here like IGD,
+- * we have to pass a specific option to qemu.
++ * The IGD is always at 0000:00:02.0, and QEMU's igd-passthru handling
++ * assumes the same. A discrete GPU or a VF of the IGD is not the IGD, and
++ * on a host without an IGD any other device can sit at that address.
+  */
+-bool libxl__is_igd_vga_passthru(libxl__gc *gc,
+-                                const libxl_domain_config *d_config)
++static bool pci_devs_have_igd(libxl__gc *gc, libxl_device_pci *pcis,
++                              unsigned int num)
+ {
+     unsigned int i;
+     uint16_t pt_vendor, pt_device;
+     unsigned long class;
+ 
+-    for (i = 0 ; i < d_config->num_pcidevs ; i++) {
+-        libxl_device_pci *pci = &d_config->pcidevs[i];
++    for (i = 0 ; i < num ; i++) {
++        libxl_device_pci *pci = &pcis[i];
++
++        if (pci->domain != 0 || pci->bus != 0 || pci->dev != 2 ||
++            pci->func != 0)
++            continue;
++
+         pt_vendor = sysfs_dev_get_vendor(gc, pci);
+         pt_device = sysfs_dev_get_device(gc, pci);
+ 
+@@ -637,9 +643,6 @@ bool libxl__is_igd_vga_passthru(libxl__gc *gc,
+             pt_vendor != 0x8086)
+             continue;
+ 
+-        /* Skip VF, those don't need QEMU hack */
+-        if (pci->func)
+-            continue;
+         if (sysfs_dev_get_class(gc, pci, &class))
+             continue;
+         if (class == 0x030000 || class == 0x038000)
+@@ -649,6 +652,16 @@ bool libxl__is_igd_vga_passthru(libxl__gc *gc,
+     return false;
+ }
+ 
++/*
++ * Some devices may need some ways to work well. Here like IGD,
++ * we have to pass a specific option to qemu.
++ */
++bool libxl__is_igd_vga_passthru(libxl__gc *gc,
++                                const libxl_domain_config *d_config)
++{
++    return pci_devs_have_igd(gc, d_config->pcidevs, d_config->num_pcidevs);
++}
++
+ /*
+  * A brief comment about slots.  I don't know what slots are for; however,
+  * I have by experimentation determined:
+@@ -2556,35 +2569,17 @@ static int libxl__grant_igd_opregion_permission(libxl__gc *gc, const uint32_t do
+ int libxl__grant_vga_iomem_permission(libxl__gc *gc, const uint32_t domid,
+                                       libxl_domain_config *const d_config)
+ {
+-    int i, ret = 0;
+-    bool vga_found = false, igd_found = false;
++    int ret;
+ 
+-    if (!libxl_defbool_val(d_config->b_info.u.hvm.gfx_passthru))
++    if (!libxl_defbool_val(d_config->b_info.u.hvm.gfx_passthru) ||
++        !libxl__is_igd_vga_passthru(gc, d_config))
+         return 0;
+ 
+-    for (i = 0 ; i < d_config->num_pcidevs && !igd_found ; i++) {
+-        libxl_device_pci *pci = &d_config->pcidevs[i];
+-        unsigned long pci_device_class;
+-
+-        if (sysfs_dev_get_class(gc, pci, &pci_device_class))
+-            continue;
+-        if (pci_device_class != 0x030000 && /* VGA class */
+-                pci_device_class != 0x038000) /* Display class */
+-            continue;
+-
+-        vga_found = true;
+-        if (pci->bus == 0 && pci->dev == 2 && pci->func == 0)
+-            igd_found = true;
+-    }
+-
+-    if (vga_found)
+-        ret = libxl__grant_legacy_vga_permissions(gc, domid);
++    ret = libxl__grant_legacy_vga_permissions(gc, domid);
+     if (ret < 0)
+         return ret;
+-    if (igd_found)
+-        ret = libxl__grant_igd_opregion_permission(gc, domid);
+ 
+-    return ret;
++    return libxl__grant_igd_opregion_permission(gc, domid);
+ }
+ 
+ static int libxl_device_pci_compare(const libxl_device_pci *d1,
+-- 
+2.43.0
+
