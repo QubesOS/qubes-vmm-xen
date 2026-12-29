@@ -1,0 +1,218 @@
+From dafcf5118d8edee5672d2e3845fedf3cb750b3c8 Mon Sep 17 00:00:00 2001
+From: faycalbaklouti <133955468+faycalbaklouti@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 04:50:04 +0000
+Subject: [PATCH] libxl: revoke IGD permissions on detach
+
+libxl gives the domain and its stubdomain permission to map the legacy
+VGA ports and memory of the host and the OpRegion of the IGD, and never
+takes it back. Revoke it in pci_remove_detached(), which runs for the
+domain and for its stubdomain. This only removes the permission to map.
+QEMU still removes the existing mappings when it deletes the device.
+
+Do it only for the IGD. Another device can sit at 0000:00:02.0, and
+offset 0xfc of its config space is not an OpRegion address.
+
+The OpRegion register of the IGD reads 0 when the firmware left the
+OpRegion out, and all ones when the IGD does not answer. Neither is an
+address. Skip them when granting and revoking, so libxl does not touch
+pages 0 to 2 or the pages around 4 GiB.
+
+Check the result of fread() when reading the OpRegion address. fread()
+returns 0 on failure, not a negative error, so libxl granted access to
+whatever the address variable held.
+---
+ tools/libs/light/libxl_pci.c | 120 +++++++++++++++++++++++++++++------
+ 1 file changed, 99 insertions(+), 21 deletions(-)
+
+diff --git a/tools/libs/light/libxl_pci.c b/tools/libs/light/libxl_pci.c
+index 3ad7380560..64e6ed298a 100644
+--- a/tools/libs/light/libxl_pci.c
++++ b/tools/libs/light/libxl_pci.c
+@@ -652,6 +652,11 @@ static bool pci_devs_have_igd(libxl__gc *gc, libxl_device_pci *pcis,
+     return false;
+ }
+ 
++static bool pci_is_igd(libxl__gc *gc, libxl_device_pci *pci)
++{
++    return pci_devs_have_igd(gc, pci, 1);
++}
++
+ /*
+  * Some devices may need some ways to work well. Here like IGD,
+  * we have to pass a specific option to qemu.
+@@ -1880,6 +1885,8 @@ static void pci_remove_stubdom_done(libxl__egc *egc,
+     libxl__ao_device *aodev);
+ static void pci_remove_done(libxl__egc *egc,
+     pci_remove_state *prs, int rc);
++static void libxl__revoke_igd_permissions(libxl__gc *gc,
++    const uint32_t domid);
+ 
+ static void do_pci_remove(libxl__egc *egc, pci_remove_state *prs)
+ {
+@@ -2132,6 +2139,9 @@ static void pci_remove_detached(libxl__egc *egc,
+     fclose(f);
+ 
+ skip_bar:
++    if (pci_is_igd(gc, pci))
++        libxl__revoke_igd_permissions(gc, domid);
++
+     if (!pci_supp_legacy_irq())
+         goto skip_legacy_irq;
+ 
+@@ -2454,15 +2464,17 @@ void libxl__device_pci_destroy_all(libxl__egc *egc, uint32_t domid,
+     libxl_device_pci_list_free(pcis, num);
+ }
+ 
++static const uint64_t vga_iomem_start = 0xa0000 >> XC_PAGE_SHIFT;
++static const uint64_t vga_iomem_npages = 0x20; /* VGA RAM, no VBIOS */
++static const uint64_t vga_ioport_start[] = {0x3B0, 0x3C0};
++static const uint64_t vga_ioport_size[] = {0xC, 0x20};
++static const uint64_t igd_opregion_npages = 0x3;
++
+ static int libxl__grant_legacy_vga_permissions(libxl__gc *gc, const uint32_t domid) {
+     int ret, i;
+-    uint64_t vga_iomem_start = 0xa0000 >> XC_PAGE_SHIFT;
+-    uint64_t vga_iomem_npages = 0x20; // vga ram + vbios
+     uint64_t vga_vbios_start = 0xc0000 >> XC_PAGE_SHIFT;
+     uint64_t vga_vbios_npages = 0x20;
+     uint32_t stubdom_domid = libxl_get_stubdom_id(CTX, domid);
+-    uint64_t vga_ioport_start[] = {0x3B0, 0x3C0};
+-    uint64_t vga_ioport_size[] = {0xC, 0x20};
+ 
+     // VGA RAM
+     ret = xc_domain_iomem_permission(CTX->xch, stubdom_domid,
+@@ -2518,12 +2530,18 @@ static int libxl__grant_legacy_vga_permissions(libxl__gc *gc, const uint32_t dom
+     return 0;
+ }
+ 
+-static int libxl__grant_igd_opregion_permission(libxl__gc *gc, const uint32_t domid) {
++/*
++ * Get the page frame of the OpRegion of the IGD into *mfn_r, 0 if there is
++ * none. The register is 0 when the firmware left the OpRegion out and all
++ * ones when the IGD does not answer, neither is an address.
++ */
++static int libxl__igd_opregion_mfn(libxl__gc *gc, const uint32_t domid,
++                                   unsigned long *mfn_r)
++{
+     char* sysfs_path;
+     FILE* f;
+     uint32_t igd_host_opregion;
+-    int ret = 0;
+-    uint32_t stubdom_domid = libxl_get_stubdom_id(CTX, domid);
++    int ret;
+ 
+     sysfs_path = GCSPRINTF(SYSFS_PCI_DEV"/"PCI_BDF"/config", 0, 0, 2, 0);
+     f = fopen(sysfs_path, "r");
+@@ -2535,35 +2553,95 @@ static int libxl__grant_igd_opregion_permission(libxl__gc *gc, const uint32_t do
+     ret = fseek(f, 0xfc, SEEK_SET);
+     if (ret < 0) {
+         LOGED(ERROR, domid, "Unable to lseek in PCI config space");
++        ret = ERROR_FAIL;
+         goto out;
+     }
+ 
+-    ret = fread((void*)&igd_host_opregion, 4, 1, f);
+-    if (ret < 0) {
++    if (fread(&igd_host_opregion, 4, 1, f) != 1) {
+         LOGED(ERROR, domid, "Unable to read opregion register");
++        ret = ERROR_FAIL;
+         goto out;
+     }
+ 
+-    ret = xc_domain_iomem_permission(CTX->xch, stubdom_domid,
+-                                     (unsigned long)(igd_host_opregion >> XC_PAGE_SHIFT), 0x3, 1);
++    *mfn_r = 0;
++    if (igd_host_opregion != 0 && igd_host_opregion != ~0U)
++        *mfn_r = igd_host_opregion >> XC_PAGE_SHIFT;
++
++    out:
++    fclose(f);
++    return ret;
++}
++
++static int libxl__grant_igd_opregion_permission(libxl__gc *gc,
++                                                const uint32_t domid)
++{
++    unsigned long mfn;
++    int ret;
++    uint32_t stubdom_domid = libxl_get_stubdom_id(CTX, domid);
++
++    ret = libxl__igd_opregion_mfn(gc, domid, &mfn);
++    if (ret < 0)
++        return ret;
++    if (!mfn)
++        return 0;
++
++    ret = xc_domain_iomem_permission(CTX->xch, stubdom_domid, mfn,
++                                     igd_opregion_npages, 1);
+     if (ret < 0) {
+         LOGED(ERROR, domid,
+-              "failed to give stubdom%d access to %"PRIx32" opregions for igd passthrough", stubdom_domid, igd_host_opregion);
+-        goto out;
++              "failed to give stubdom%d access to opregion mfn %#lx "
++              "for igd passthrough", stubdom_domid, mfn);
++        return ret;
+     }
+ 
+-    ret = xc_domain_iomem_permission(CTX->xch, domid,
+-                                     (unsigned long)(igd_host_opregion >> XC_PAGE_SHIFT), 0x3, 1);
++    ret = xc_domain_iomem_permission(CTX->xch, domid, mfn,
++                                     igd_opregion_npages, 1);
+     if (ret < 0) {
+         LOGED(ERROR, domid,
+-              "failed to give dom%d access to %"PRIx32" opregions for igd passthrough", domid, igd_host_opregion);
+-        goto out;
++              "failed to give dom%d access to opregion mfn %#lx "
++              "for igd passthrough", domid, mfn);
++        return ret;
+     }
+ 
+-    out:
+-    if(f)
+-        fclose(f);
+-    return ret;
++    return 0;
++}
++
++/*
++ * Take back what libxl__grant_vga_iomem_permission() gave to this domain.
++ * The VBIOS mapping made for the stubdomain is not undone, Xen ignores it
++ * for the PV stubdomain libxl starts.
++ */
++static void libxl__revoke_igd_permissions(libxl__gc *gc,
++                                          const uint32_t domid)
++{
++    unsigned long mfn;
++    int i;
++
++    if (xc_domain_iomem_permission(CTX->xch, domid, vga_iomem_start,
++                                   vga_iomem_npages, 0) < 0)
++        LOGED(ERROR, domid,
++              "failed to revoke dom%d access to iomem range "
++              "%"PRIx64"-%"PRIx64" for VGA passthru", domid,
++              vga_iomem_start, vga_iomem_start + vga_iomem_npages - 1);
++
++    for (i = 0 ; i < 2 ; i++) {
++        if (xc_domain_ioport_permission(CTX->xch, domid,
++                                        vga_ioport_start[i],
++                                        vga_ioport_size[i], 0) < 0)
++            LOGED(ERROR, domid,
++                  "failed to revoke dom%d access to ioport range "
++                  "%"PRIx64"-%"PRIx64" for VGA passthru", domid,
++                  vga_ioport_start[i],
++                  vga_ioport_start[i] + vga_ioport_size[i] - 1);
++    }
++
++    if (libxl__igd_opregion_mfn(gc, domid, &mfn) < 0 || !mfn)
++        return;
++    if (xc_domain_iomem_permission(CTX->xch, domid, mfn,
++                                   igd_opregion_npages, 0) < 0)
++        LOGED(ERROR, domid,
++              "failed to revoke dom%d access to opregion mfn %#lx "
++              "for igd passthrough", domid, mfn);
+ }
+ 
+ int libxl__grant_vga_iomem_permission(libxl__gc *gc, const uint32_t domid,
+-- 
+2.43.0
+
